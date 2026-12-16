@@ -16,6 +16,7 @@ static const SubGhzBlockConst kia_protocol_v0_const = {
 #define KIA_V0_TYPE_KIA    1U
 #define KIA_V0_TYPE_SUZUKI 2U
 #define KIA_V0_TYPE_HONDA  3U
+#define KIA_V0_TYPE_MITSU  4U
 
 #define KIA_V0_BIT_COUNT_KIA    61U
 #define KIA_V0_BIT_COUNT_SUZUKI 64U
@@ -28,14 +29,17 @@ static const SubGhzBlockConst kia_protocol_v0_const = {
 #define KIA_V0_SUZUKI_GAP      2000U
 #define KIA_V0_SUZUKI_GAP_SPAN 500U
 
-#define KIA_V0_TYPE1_SYNC           750U
-#define KIA_V0_TYPE1_PREAMBLE_PAIRS 0x13FU
-#define KIA_V0_TYPE2_PREAMBLE_PAIRS 0x140U
-#define KIA_V0_TAIL_PREAMBLE_PAIRS  0x0FU
+#define KIA_V0_TYPE1_SYNC                750U
+#define KIA_V0_TYPE1_PREAMBLE_PAIRS      0x13FU
+#define KIA_V0_TYPE2_PREAMBLE_PAIRS      0x140U
+#define KIA_V0_TAIL_PREAMBLE_PAIRS       0x0FU
+#define KIA_V0_MITSU_TAIL_PREAMBLE_PAIRS 0x50U
+#define KIA_V0_MITSU_PREAMBLE_MIN        72U
+#define KIA_V0_MITSU_PREAMBLE_MAX        88U
 
-#define KIA_V0_UPLOAD_CAPACITY                                                  \
-    ((KIA_V0_TYPE2_PREAMBLE_PAIRS * 2U) + (KIA_V0_BIT_COUNT_SUZUKI * 2U) + 3U + \
-     (KIA_V0_TAIL_PREAMBLE_PAIRS * 2U) + (KIA_V0_BIT_COUNT_SUZUKI * 2U))
+#define KIA_V0_UPLOAD_CAPACITY                                                       \
+    ((KIA_V0_TYPE2_PREAMBLE_PAIRS * 2U) + 2U + (KIA_V0_BIT_COUNT_SUZUKI * 2U) + 3U + \
+     (KIA_V0_MITSU_TAIL_PREAMBLE_PAIRS * 2U) + (KIA_V0_BIT_COUNT_SUZUKI * 2U) + 4U)
 _Static_assert(
     KIA_V0_UPLOAD_CAPACITY <= PP_SHARED_UPLOAD_CAPACITY,
     "KIA_V0_UPLOAD_CAPACITY exceeds shared upload slab");
@@ -64,6 +68,8 @@ struct SubGhzProtocolDecoderKIA {
     uint16_t packet_bit_count;
     uint16_t preamble_pairs;
     uint8_t type;
+    uint64_t last_kia_data;
+    bool have_last_kia;
 };
 
 struct SubGhzProtocolEncoderKIA {
@@ -328,6 +334,8 @@ static const char* kia_v0_protocol_name(uint8_t type) {
         return "Suzuki V0";
     case KIA_V0_TYPE_HONDA:
         return "Honda V0";
+    case KIA_V0_TYPE_MITSU:
+        return "Mitsubishi V0";
     default:
         return KIA_PROTOCOL_V0_NAME;
     }
@@ -347,6 +355,18 @@ static const char* kia_v0_button_name(uint8_t button, uint8_t type) {
         case 0x04:
             return "Unlock";
         case 0x02:
+            return "Trunk";
+        default:
+            return "??";
+        }
+    }
+    if(type == KIA_V0_TYPE_MITSU) {
+        switch(button) {
+        case 0x03:
+            return "Lock";
+        case 0x04:
+            return "Unlock";
+        case 0x06:
             return "Trunk";
         default:
             return "??";
@@ -378,7 +398,7 @@ static void kia_v0_parse_data(
         kia_v0_parse_family_raw(generic->data, type, fields);
         generic->data_count_bit = (type == KIA_V0_TYPE_SUZUKI) ? KIA_V0_BIT_COUNT_SUZUKI :
                                                                  KIA_V0_BIT_COUNT_KIA;
-        if(type == KIA_V0_TYPE_KIA) {
+        if((type == KIA_V0_TYPE_KIA) || (type == KIA_V0_TYPE_MITSU)) {
             fields->crc_valid = kia_v0_verify_crc_poly(generic->data);
         }
     }
@@ -427,7 +447,15 @@ static void kia_v0_decoder_finish_kia_or_honda_at_gap(SubGhzProtocolDecoderKIA* 
 
     const uint64_t data = instance->decoder.decode_data;
     if(kia_v0_verify_crc_poly(data)) {
-        kia_v0_decoder_commit(instance, data, KIA_V0_TYPE_KIA, KIA_V0_BIT_COUNT_KIA);
+        uint8_t type = KIA_V0_TYPE_KIA;
+        if(instance->have_last_kia && (instance->last_kia_data == data) &&
+           (instance->preamble_pairs >= KIA_V0_MITSU_PREAMBLE_MIN) &&
+           (instance->preamble_pairs <= KIA_V0_MITSU_PREAMBLE_MAX)) {
+            type = KIA_V0_TYPE_MITSU;
+        }
+        instance->last_kia_data = data;
+        instance->have_last_kia = true;
+        kia_v0_decoder_commit(instance, data, type, KIA_V0_BIT_COUNT_KIA);
         return;
     }
 
@@ -550,6 +578,29 @@ static void kia_v0_build_suzuki_upload(SubGhzProtocolEncoderKIA* instance, uint6
 }
 
 #endif
+#ifdef ENABLE_EMULATE_FEATURE
+
+static void kia_v0_build_mitsu_upload(SubGhzProtocolEncoderKIA* instance, uint64_t raw) {
+    size_t index = 0;
+
+    instance->encoder.upload[index++] = level_duration_make(true, KIA_V0_TYPE1_SYNC);
+    instance->encoder.upload[index++] = level_duration_make(false, KIA_V0_TYPE1_SYNC);
+    index =
+        kia_v0_append_short_pairs(instance->encoder.upload, index, KIA_V0_TYPE1_PREAMBLE_PAIRS);
+    index = kia_v0_append_data_pairs(instance->encoder.upload, index, raw, KIA_V0_BIT_COUNT_KIA);
+    instance->encoder.upload[index++] = level_duration_make(true, 1500);
+    instance->encoder.upload[index++] = level_duration_make(false, 1500);
+    index = kia_v0_append_short_pairs(
+        instance->encoder.upload, index, KIA_V0_MITSU_TAIL_PREAMBLE_PAIRS);
+    index = kia_v0_append_data_pairs(instance->encoder.upload, index, raw, KIA_V0_BIT_COUNT_KIA);
+    instance->encoder.upload[index++] = level_duration_make(true, 1500);
+    instance->encoder.upload[index++] = level_duration_make(false, 1500);
+
+    instance->encoder.front = 0;
+    instance->encoder.size_upload = index;
+}
+
+#endif
 
 static uint8_t kia_v0_infer_type_from_bits(uint32_t bits) {
     if(bits == KIA_V0_BIT_COUNT_KIA) return KIA_V0_TYPE_KIA;
@@ -605,7 +656,11 @@ static void kia_v0_encoder_apply_fields(SubGhzProtocolEncoderKIA* instance) {
                 instance->fields.crc);
             instance->generic.data_count_bit = KIA_V0_BIT_COUNT_KIA;
             kia_v0_parse_data(&instance->generic, instance->type, &instance->fields, NULL);
-            kia_v0_build_kia_upload(instance, instance->generic.data);
+            if(instance->type == KIA_V0_TYPE_MITSU) {
+                kia_v0_build_mitsu_upload(instance, instance->generic.data);
+            } else {
+                kia_v0_build_kia_upload(instance, instance->generic.data);
+            }
         }
     }
 }
@@ -710,7 +765,7 @@ SubGhzProtocolStatus
 
     uint32_t type_u32 = kia_v0_infer_type_from_bits(bits);
     pp_encoder_read_fields(flipper_format, NULL, NULL, NULL, &type_u32);
-    if(type_u32 < KIA_V0_TYPE_KIA || type_u32 > KIA_V0_TYPE_HONDA) {
+    if(type_u32 < KIA_V0_TYPE_KIA || type_u32 > KIA_V0_TYPE_MITSU) {
         return SubGhzProtocolStatusErrorValueBitCount;
     }
     instance->type = (uint8_t)type_u32;
@@ -834,6 +889,8 @@ void subghz_protocol_decoder_kia_reset(void* context) {
     SubGhzProtocolDecoderKIA* instance = context;
     kia_v0_decoder_state_clear(instance);
     instance->type = 0;
+    instance->have_last_kia = false;
+    instance->last_kia_data = 0;
 }
 
 void subghz_protocol_decoder_kia_feed(void* context, bool level, uint32_t duration) {
